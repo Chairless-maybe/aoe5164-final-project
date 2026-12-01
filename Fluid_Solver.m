@@ -92,25 +92,25 @@ function [U_nplusone, F_nplusone, p_nplusone] = compute_fluid_properties(U_n, F_
     U_nplusone = zeros(size(U_prev));
     F_nplusone = zeros(size(F_prev));
 
-    F_diff = F[:, 2:n_cells + 1] - F[:, 1:n_cells];
+    F_diff = F(:, 2:n_cells + 1) - F(:, 1:n_cells);
 
     % Real cell properties
-    U_nplusone[:, real_cells] = (U_n[:, real_cells] * dx_n - dt * (F_diff)) / dx_nplusone;
+    U_nplusone(:, real_cells) = (U_n(:, real_cells) * dx_n - dt * (F_diff)) / dx_nplusone;
 
     % Left fictitious cell properties are reflective symmetric
-    U_nplusone[:, 1:2] = U_nplusone[:, 4:-1:3];
-    U_nplusone[2, 1:2] *= -1;
+    U_nplusone(:, 1:2) = U_nplusone(:, 4:-1:3);
+    U_nplusone(2, 1:2) *= -1;
 
     % Right fictitious cell properties given by Equation 6
-    U1_right_ficticious = U_nplusone[1, real_cells[end]:-1:real_cells[end] - 1]; % density
-    U2_right_ficticious = (- U_nplusone[2, real_cells[end]:-1:real_cells[end] - 1] + 2 * udot_str_nplusone) * U1_right_ficticious; % density * velocity
+    U1_right_ficticious = U_nplusone(1, real_cells(end):-1:real_cells(end) - 1); % density
+    U2_right_ficticious = (- U_nplusone(2, real_cells(end):-1:real_cells(end) - 1) + 2 * udot_str_nplusone) * U1_right_ficticious; % density * velocity
 
-    U_right = U_nplusone[:, real_cells[end]:-1:real_cells[end] - 1]
+    U_right = U_nplusone(:, real_cells(end):-1:real_cells(end) - 1);
 
     % Pressure calculation. See Equation 3 in Toro for pressure-energy relation.
-    p_right_fictitious = compute_fluid_pressure(U_right[3], gamma, U_right[1], U_right[2] ./ U_right[1])
+    p_right_fictitious = compute_fluid_pressure(U_right(3), gamma, U_right(1), U_right(2) ./ U_right(1));
     U3_right_fictitious = 0.5 * U1_right_ficticious .* (U2_right_ficticious ./ U1_right_ficticious).^2 + ...
                           p_right_fictitious / (gamma - 1);
 
-    U_nplusone[:, real_cells[end] + 1:real_cells[end] + 2] = [U1_right_ficticious; U2_right_ficticious; U3_right_fictitious];
+    U_nplusone(:, real_cells(end) + 1:real_cells(end) + 2) = [U1_right_ficticious; U2_right_ficticious; U3_right_fictitious];
 end
