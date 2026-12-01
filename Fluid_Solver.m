@@ -89,8 +89,8 @@ function [U_nplusone, F_nplusone, p_nplusone] = compute_fluid_properties(U_n, F_
 
     real_cells = [3:n_cells + 2];
 
-    U_nplusone = zeros(size(U_prev));
-    F_nplusone = zeros(size(F_prev));
+    U_nplusone = zeros(size(U_n));
+    F_nplusone = zeros(size(F_n));
 
     F_diff = F(:, 2:n_cells + 1) - F(:, 1:n_cells);
 
