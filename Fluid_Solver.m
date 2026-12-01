@@ -38,7 +38,7 @@ function riemann_solution = riemann_roe(U_L, U_R, F_L, F_R, gamma)
     rho_avg = sqrt(rho_L .* rho_R);
     u_avg = (sqrt(rho_L) .* u_L + sqrt(rho_R) .* u_R) ./ (sqrt(rho_L) + sqrt(rho_R));
     h_avg = (sqrt(rho_L) .* h_L + sqrt(rho_R) .* h_R) ./ (sqrt(rho_L) + sqrt(rho_R));
-    a_avg = sqrt((gamma - 1) * (h_avg - 0.5 * u_avg .^2))
+    a_avg = sqrt((gamma - 1) * (h_avg - 0.5 * u_avg .^2));
     
     % Wave speeds
     % lambda_avg_1 = u_avg - a_avg;
@@ -72,7 +72,7 @@ function riemann_solution = riemann_roe(U_L, U_R, F_L, F_R, gamma)
     lambda_3 = max(u_R + a_R, u_star + a_R_star);
 
     wave_speeds = [lambda_1; lambda_2; lambda_3];
-    density_jumps = [alpha_avg_3; alpha_avg_2; alpha_avg_1];
+    density_jumps = [alpha_avg_3; rho_R_star - rho_L_star; alpha_avg_1];
     star_state_vars = [p_star; u_star; rho_L_star; rho_R_star];
 
     riemann_solution = [];
@@ -113,9 +113,4 @@ function [U_nplusone, F_nplusone, p_nplusone] = compute_fluid_properties(U_n, F_
                           p_right_fictitious / (gamma - 1);
 
     U_nplusone[:, real_cells[end] + 1:real_cells[end] + 2] = [U1_right_ficticious; U2_right_ficticious; U3_right_fictitious];
-
-
-
-    % U_nplusone[1, real_cells[end] + 1: real_cells[end] + 2] = U1_right_ficticious;
-    % U_nplusone[2, real_cells[end] + 1: real_cells[end] + 2] = U2_right_ficticious;
 end
