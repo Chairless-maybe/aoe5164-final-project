@@ -8,140 +8,241 @@
 % U has the shape: (3, n_cells + 4)
 % F has the shape: (3, n_cells + 1), and flux is defined only for non-fictitious cells.
 
-function U_F_p = Fluid_Solver(U_n, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cfl_coeff)
+function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cfl_coeff)
     % First, calculate flux by the WAF method.
+    % L is the zero-displacement length of the fluid domain.
 
     % a: Solve Riemann problem
     U_L = U_n(:, 1:end - 1);
     U_R = U_n(:, 2:end);
-    riemann_solution = riemann_roe(U_L, U_R, gamma);
+    %riemann_solution = riemann_roe(U_L, U_R, gamma);
+    riemann_solution = riemann_exact(U_L, U_R, gamma);
     wave_velocities = riemann_solution{1};
     density_jumps = riemann_solution{2};
     star_state_vars = riemann_solution{3};
+    energy_jumps = riemann_solution{4};
 
-    p_star = star_state_vars(1);
-    u_star = star_state_vars(2);
-    rho_L_star = star_state_vars(3);
-    rho_R_star = star_state_vars(4);
+    p_star = star_state_vars(1, :);
+    u_star = star_state_vars(2, :);
+    rho_L_star = star_state_vars(3, :);
+    rho_R_star = star_state_vars(4, :);
 
-    E_L_star = compute_fluid_energy(p_star, gamma, u_star, rho_L_star);
-    E_R_star = compute_fluid_energy(p_star, gamma, u_star, rho_R_star);
+    E_L_star = compute_fluid_energy(p_star, gamma, rho_L_star, u_star);
+    E_R_star = compute_fluid_energy(p_star, gamma, rho_R_star, u_star);
 
     U_L_star = [rho_L_star; u_star .* rho_L_star; E_L_star];
     U_R_star = [rho_R_star; u_star .* rho_R_star; E_R_star];
 
-    r_i_k = flow_parameters(density_jumps, wave_velocities);
-    dt = cfl_coeff * dx_n / max(abs(wave_velocities));
-    courant_k = wave_velocities(2:end - 1) / (dx_n / dt);
-    B_k = superbee_limiter(r_i_k);
+    dx_n = (u_str_n + L) / n_cells;
 
-    modified_courant = sign(courant_k) * (1 - (1 - abs(courant_k)) .* B_k);
+    r_i_k = flow_parameters(density_jumps, wave_velocities);
+    r_i_k_e = flow_parameters(energy_jumps, wave_velocities);
+    dt = cfl_coeff * dx_n / max(abs(wave_velocities), [], "all");
+    courant_k = wave_velocities(:, 2:end - 1) / (dx_n / dt);
+    
+    if any(abs(courant_k) > 1)
+        disp(courant_k(abs(courant_k) > 1))
+    end
+
+    B_k = min(superbee_limiter(r_i_k), superbee_limiter(r_i_k_e)); % Choose minimum of density-based or energy-based limiter.
 
     % Get predicted structural position
     [u_str_nplusone, u_d_nplusone, ~, ~] = structural_predictor(u_str_n, u_d_n, u_dd_n, dt);
+    dx_nplusone = (u_str_nplusone + L) / n_cells;
+
+    modified_courant = sign(courant_k) .* (1 - (1 - abs(courant_k)) .* B_k);
+    if any(abs(modified_courant) > 1)
+        disp(courant_k(abs(modified_courant) > 1))
+    end
 
     % Calculate coordinate velocity at each cell boundary (including the
     % imaginary cells)
     interface_velocities = u_d_nplusone / n_cells * (-2:n_cells + 2);
 
-    density = U_n(1);
-    velocity = U_n(2) ./ density;
-    energy = U_n(3) ./ density;
-    p = compute_fluid_pressure(energy .* density, gamma, density, velocity);
-    contravariant_velocity = velocity - 0.5 * (interface_velocities(1:end-1) + interface_velocities(2:end));
+    %density = U_n(1, :);
+    %velocity = U_n(2, :) ./ density;
+    %energy = U_n(3, :) ./ density;
+    %p = compute_fluid_pressure(energy .* density, gamma, density, velocity);
+    %contravariant_velocity = velocity - 0.5 * (interface_velocities(1:end-1) + interface_velocities(2:end));
 
     % Flux vector at each node
-    F_i = [density .* contravariant_velocity;...
-           density .* velocity .* contravariant_velocity + p;...
-           density .* energy .* contravariant_velocity + velocity .* p];
+    %F_i = [density .* contravariant_velocity;...
+    %       density .* velocity .* contravariant_velocity + p;...
+    %       energy .* contravariant_velocity + velocity .* p];
 
     all_Us = cat(3, U_L, U_L_star, U_R_star, U_R);
     all_Fs = [];
     for i = 1:4
-        this_U = all_Us(i);
-        this_density = this_U(1);
-        this_velocity = this_U(2);
-        this_energy = this_U(3);
-        this_p = compute_fluid_pressure(this_energy .* this_density, gamma, this_density, this_velocity);
+        this_U = all_Us(:, :, i);
+        this_density = this_U(1, :);
+        this_velocity = this_U(2, :) ./ this_density;
+        this_energy = this_U(3, :);
+        this_p = compute_fluid_pressure(this_energy, gamma, this_density, this_velocity);
         this_contravariant_v = this_velocity - interface_velocities(2:end-1);
         all_Fs(:,:,i) = [this_density .* this_contravariant_v;...
                          this_density .* this_velocity .* this_contravariant_v + this_p;...
-                         this_density .* this_energy .* this_contravariant_v + this_velocity .* this_p];
+                         this_energy .* this_contravariant_v + this_velocity .* this_p];
     end
 
     % Flux difference across each wave
     delta_F_i_k = [];
     for k = 1:3
-        delta_F_i_k(:,:,k) = all_Fs(:,:,k+1) - all_Fs(:,:k);
+        delta_F_i_k(:,:,k) = all_Fs(:,:,k+1) - all_Fs(:,:,k);
     end
+
+    delta_F_i_k = delta_F_i_k(:,2:end-1,:);
+    delta_F_contribution = zeros([3, n_cells+1]);
     
-    delta_F_contribution = zeros([3, n_cells + 3]);
-    
-    for i = 1:n_cells + 3
+    for i = 1:n_cells+1
         this_contrib = [0; 0; 0];
         for k = 1:3
-            this_contrib = this_contrib + 0.5 * A_k(k, i) * modified_courant(k, i) * delta_F_i_k(:,i,k);
+            this_contrib = this_contrib + 0.5 * modified_courant(k, i) .* delta_F_i_k(:,i,k); % for equation 96 flux
         end
 
         delta_F_contribution(:, i) = this_contrib;
     end
 
+    % Roe flux from Toro equation 53:
+    %F_n = 0.5 * (all_Fs(:, 2:end-1, 1) + all_Fs(:, 2:end-1, 4))
+
     % Interfacial flux from Toro equation 96:
-    F_n = 0.5 * (F_i(:, 1:end-1) + F_i(:, 2:end)) - delta_F_contribution;
+    % Derived from the flux from U_L_star and U_R_star.
+    F_n = 0.5 * (all_Fs(:, 2:end-1, 1) + all_Fs(:, 2:end-1, 4)) - delta_F_contribution;
 
     % Next, compute new properties from computed flux.
-    dx_nplusone = u_str_nplusone / n_cells;
-    dx_n = u_str_n / n_cells;
-
-    real_cells = [3:n_cells + 2];
+    real_cells = 3:n_cells + 2;
 
     U_nplusone = zeros(size(U_n));
 
-    F_diff = F_n(:, 2:n_cells + 3) - F_n(:, 1:n_cells + 2);
+    F_diff = F_n(:, 2:n_cells + 1) - F_n(:, 1:n_cells);
 
     % Real cell properties
-    U_nplusone(:, real_cells) = (U_n(:, real_cells) * dx_n - dt * (F_diff(:, 2:n_cells + 1))) / dx_nplusone;
+    U_nplusone(:, real_cells) = (U_n(:, real_cells) * dx_n - dt * (F_diff)) / dx_nplusone;
 
     % Left fictitious cell properties are reflective symmetric
     U_nplusone(:, 1:2) = U_nplusone(:, 4:-1:3);
     U_nplusone(2, 1:2) = U_nplusone(2, 1:2) * -1;
 
     % Right fictitious cell properties given by Equation 6
-    U1_right_ficticious = U_nplusone(1, real_cells(end):-1:real_cells(end) - 1); % density
-    U2_right_ficticious = (- U_nplusone(2, real_cells(end):-1:real_cells(end) - 1) + 2 * udot_str_nplusone) * U1_right_ficticious; % density * velocity
-
-    U_right = U_nplusone(:, real_cells(end):-1:real_cells(end) - 1);
-
-    % Pressure calculation. See Equation 3 in Toro for pressure-energy relation.
-    p_right_fictitious = compute_fluid_pressure(U_right(3), gamma, U_right(1), U_right(2) ./ U_right(1));
-    U3_right_fictitious = 0.5 * U1_right_ficticious .* (U2_right_ficticious ./ U1_right_ficticious).^2 + ...
-                          p_right_fictitious / (gamma - 1);
-
-    U_nplusone(:, real_cells(end) + 1:real_cells(end) + 2) = [U1_right_ficticious; U2_right_ficticious; U3_right_fictitious];
+    %U1_right_fictitious = U_nplusone(1, real_cells(end):-1:real_cells(end) - 1); % density
+    %U2_right_fictitious = (- U_nplusone(2, real_cells(end):-1:real_cells(end) - 1) + 2 * udot_str_nplusone) * U1_right_ficticious; % density * velocity
     
-    surface_p = p_star(end);
+    %U_right = U_nplusone(:, real_cells(end):-1:real_cells(end) - 1);
+    % Pressure calculation. See Equation 3 in Toro for pressure-energy relation.
+    %p_right_fictitious = compute_fluid_pressure(U_right(3), gamma, U_right(1), U_right(2) ./ U_right(1));
+    %U3_right_fictitious = 0.5 * U1_right_ficticious .* (U2_right_ficticious ./ U1_right_ficticious).^2 + ...
+    %    p_right_fictitious / (gamma - 1);
+    % Right fictitious cells with fixed wall boundary condition
+    U1_right_fictitious = U_nplusone(1, real_cells(end):-1:real_cells(end) - 1);
+    U2_right_fictitious = -U_nplusone(2, real_cells(end):-1:real_cells(end) - 1);
+    U3_right_fictitious = U_nplusone(3, real_cells(end):-1:real_cells(end) - 1);
 
-    U_F_p = {U_nplusone, F_n, surface_p, dt};
+    U_nplusone(:, real_cells(end) + 1:real_cells(end) + 2) = [U1_right_fictitious; U2_right_fictitious; U3_right_fictitious];
+    
+    %surface_p = p_star(end-1);
+    surface_p = F_n(2, end); % for fixed wall only
+
+    U_F_p = {U_nplusone, F_diff, surface_p, dt};
 end
 
-function p = compute_fluid_pressure(E, gamma, rho, v)
-    p = (gamma - 1) .* (E - 0.5 .* rho .* v.^2);
+function riemann_solution = riemann_exact(U_L, U_R, gamma)
+    % Inputs: 3-by-N conserved states [rho; rho*u; total energy density].
+    % Outputs: {3-by-N wave speeds, density jumps, 4-by-N star primitives,
+    %           3-by-N jumps in specific total energy}.
+    n = size(U_L, 2);
+    wave_speeds = zeros(3, n);
+    density_jumps = zeros(3, n);
+    star_state_vars = zeros(4, n);
+    energy_jumps = zeros(3, n);
+    
+    for i = 1:n
+        rho_L = U_L(1, i);
+        rho_R = U_R(1, i);
+        u_L = U_L(2, i) / rho_L;
+        u_R = U_R(2, i) / rho_R;
+        p_L = (gamma - 1) * (U_L(3, i) - 0.5 * U_L(2, i)^2 / rho_L);
+        p_R = (gamma - 1) * (U_R(3, i) - 0.5 * U_R(2, i)^2 / rho_R);
+        if ~all(isfinite([rho_L, rho_R, p_L, p_R])) || ...
+                rho_L <= 0 || rho_R <= 0 || p_L <= 0 || p_R <= 0
+            error('riemann_exact:invalidState', ...
+                'Nonphysical state at interface %d: rho_L=%g, p_L=%g, rho_R=%g, p_R=%g', ...
+                i, rho_L, p_L, rho_R, p_R);
+        end
+    
+        a_L = sqrt(gamma * p_L / rho_L);
+        a_R = sqrt(gamma * p_R / rho_R);
+        if u_R - u_L >= 2 * (a_L + a_R) / (gamma - 1)
+            error('riemann_exact:vacuum', 'Vacuum forms at interface %d', i);
+        end
+    
+        residual = @(p) pressure_function(p, p_L, rho_L, a_L, gamma) + ...
+            pressure_function(p, p_R, rho_R, a_R, gamma) + u_R - u_L;
+        upper = max(p_L, p_R);
+        while residual(upper) < 0
+            upper = 2 * upper;
+        end
+        if residual(upper) == 0
+            p_star = upper;
+        else
+            p_star = fzero(residual, [0, upper]);
+        end
+        f_L = pressure_function(p_star, p_L, rho_L, a_L, gamma);
+        f_R = pressure_function(p_star, p_R, rho_R, a_R, gamma);
+        u_star = 0.5 * (u_L + u_R + f_R - f_L);
+    
+        if p_star > p_L
+            ratio = p_star / p_L;
+            rho_L_star = rho_L * ((gamma + 1) * ratio + gamma - 1) / ...
+                ((gamma - 1) * ratio + gamma + 1);
+            lambda_1 = u_L - a_L * sqrt(1 + (gamma + 1) / (2 * gamma) * (ratio - 1));
+        else
+            rho_L_star = rho_L * (p_star / p_L)^(1 / gamma);
+            lambda_1 = u_L - a_L; % Rarefaction head speed (Toro's WAF choice).
+        end
+        if p_star > p_R
+            ratio = p_star / p_R;
+            rho_R_star = rho_R * ((gamma + 1) * ratio + gamma - 1) / ...
+                ((gamma - 1) * ratio + gamma + 1);
+            lambda_3 = u_R + a_R * sqrt(1 + (gamma + 1) / (2 * gamma) * (ratio - 1));
+        else
+            rho_R_star = rho_R * (p_star / p_R)^(1 / gamma);
+            lambda_3 = u_R + a_R; % Rarefaction head speed.
+        end
+    
+        e_L_star = p_star / ((gamma - 1) * rho_L_star) + 0.5 * u_star^2;
+        e_R_star = p_star / ((gamma - 1) * rho_R_star) + 0.5 * u_star^2;
+        e_L = U_L(3, i) / rho_L;
+        e_R = U_R(3, i) / rho_R;
+        wave_speeds(:, i) = [lambda_1; u_star; lambda_3];
+        density_jumps(:, i) = [rho_L_star - rho_L; ...
+            rho_R_star - rho_L_star; rho_R - rho_R_star];
+        star_state_vars(:, i) = [p_star; u_star; rho_L_star; rho_R_star];
+        energy_jumps(:, i) = [e_L_star - e_L; e_R_star - e_L_star; e_R - e_R_star];
+    end
+    riemann_solution = {wave_speeds, density_jumps, star_state_vars, energy_jumps};
 end
 
-function E = compute_fluid_energy(p, gamma, rho, v)
-    E = 0.5 * rho .* v.^2 + p ./ (gamma - 1);
+function f = pressure_function(p, p_k, rho_k, a_k, gamma)
+    if p > p_k
+        A = 2 / ((gamma + 1) * rho_k);
+        B = (gamma - 1) * p_k / (gamma + 1);
+        f = (p - p_k) * sqrt(A / (p + B));
+    else
+        exponent = (gamma - 1) / (2 * gamma);
+        f = 2 * a_k / (gamma - 1) * ((p / p_k)^exponent - 1);
+    end
 end
 
 function riemann_solution = riemann_roe(U_L, U_R, gamma)
     % Returns the solution to the Riemann problem at each cell-cell interface.
     % U_L is a list of cells to the left of each boundary
     % U_R is a list of cells to the right of each boundary
-    rho_L = U_L(1);
-    rho_R = U_R(1);
-    u_L = U_L(2) ./ rho_L;
-    u_R = U_R(2) ./ rho_R;
-    E_L = U_L(3);
-    E_R = U_R(3);
+    rho_L = U_L(1, :);
+    rho_R = U_R(1, :);
+    u_L = U_L(2, :) ./ rho_L;
+    u_R = U_R(2, :) ./ rho_R;
+    E_L = U_L(3, :);
+    E_R = U_R(3, :);
     p_L = compute_fluid_pressure(E_L, gamma, rho_L, u_L);
     p_R = compute_fluid_pressure(E_R, gamma, rho_R, u_R);
     h_L = (E_L + p_L) ./ rho_L; % specific enthalpy. See Toro equation 44
@@ -176,14 +277,18 @@ function riemann_solution = riemann_roe(U_L, U_R, gamma)
     % Speed from equation 50 in Toro
     u_star = 0.5 * ((rho_L .* u_L + alpha_avg_1 .* (u_avg - a_avg)) ./ (rho_L + alpha_avg_1) + ...
                     (rho_R .* u_R - alpha_avg_3 .* (u_avg + a_avg)) ./ (rho_R - alpha_avg_3));
-    p_star = 0.5 * (gamma - 1) * (E_L + E_R + alpha_avg_1 .* (h_avg - u_avg .* a_avg) - alpha_avg_3 .* (h_avg + u_avg .* a_avg) - 0.5 * u_star.^2 .* (rho_L_star + rho_r_star));
+    p_star = 0.5 * (gamma - 1) * (E_L + E_R + alpha_avg_1 .* (h_avg - u_avg .* a_avg) - alpha_avg_3 .* (h_avg + u_avg .* a_avg) - 0.5 * u_star.^2 .* (rho_L_star + rho_R_star));
     a_L_star = sqrt(gamma * p_star ./ rho_L_star);
     a_R_star = sqrt(gamma * p_star ./ rho_R_star);
+
+    e_jumps = [compute_fluid_energy(p_star, gamma, rho_L_star, u_star)./rho_L_star-compute_fluid_energy(p_L, gamma, rho_L, u_L)./rho_L;
+               compute_fluid_energy(p_star, gamma, rho_R_star, u_star)./rho_R_star-compute_fluid_energy(p_star, gamma, rho_L_star, u_star)./rho_L_star;
+               compute_fluid_energy(p_R, gamma, rho_R, u_R)./rho_R-compute_fluid_energy(p_star, gamma, rho_R_star, u_star)./rho_R_star];
 
     % Reinterpreted wave speeds
     lambda_1 = min([u_L - a_L; u_star - a_L_star]);
     lambda_2 = u_star;
-    lambda_3 = max(u_R + a_R, u_star + a_R_star);
+    lambda_3 = max([u_R + a_R; u_star + a_R_star]);
 
     wave_speeds = [lambda_1; lambda_2; lambda_3];
     density_jumps = [alpha_avg_1; rho_R_star - rho_L_star; alpha_avg_3];
@@ -193,6 +298,7 @@ function riemann_solution = riemann_roe(U_L, U_R, gamma)
     riemann_solution{1} = wave_speeds;
     riemann_solution{2} = density_jumps;
     riemann_solution{3} = star_state_vars;
+    riemann_solution{4} = e_jumps;
 end
    
 
@@ -202,25 +308,17 @@ function r_i_k = flow_parameters(density_jumps, wave_velocities)
     negative_velocity = wave_velocities(:, 2:end - 1) < 0;
     % r corresponds to i = 2-(N - 1)
     r_i_k = density_jumps(:, 1:end - 2) ./ density_jumps(:, 2:end - 1) .* positive_velocity + density_jumps(:, 3:end) ./ density_jumps(:, 2:end - 1) .* negative_velocity;
-    r_i_k(density_jumps==0) = 0.75;
+    num_signs = sign(density_jumps(:, 1:end - 2)) .* positive_velocity + sign(density_jumps(:, 3:end)) .* negative_velocity + 0.5;
+    denom_signs = sign(density_jumps(:, 2:end - 1)) + 0.5; % Nudge zeros to be positive
+    net_signs = num_signs .* denom_signs;
+    r_i_k(isnan(r_i_k)) = net_signs(isnan(r_i_k)) * 8; % Chosen arbitrarily. Could change later if we want.
 end
-
-% function A_k = superbee_limiter(courant_k, r_i_k)
-%     % Amplifier for wave k
-%     abs_v = abs(courant_k)
-%     abs_v(abs_v == 0) = 
-%     A_k = (1 - 2 * (1 - abs_v))/abs_v * (r >= 2) +...
-%         (1 - r * (1 - abs_v))/abs_v * (r >= 1 & r <= 2) +...
-%         1 * (r >= 0.5 & r <= 1) + ...
-%         (1 - 2 * r * (1 - abs_v))/abs_v * (r >= 0 & r <= 0.5) +...
-%         1 / abs_v * (r <= 0);
-% end
 
 function B_k = superbee_limiter(r)
     % SUPERBEE limiter
         B_k = 2 * (r >= 2) +...
-        r * (r >= 1 & r < 2) +...
-        1 * (r >= 0.5 & r < 1) + ...
-        2 * r * (r >= 0 & r < 0.5) +...
+        r .* (r >= 1 & r < 2) +...
+        1 .* (r >= 0.5 & r < 1) + ...
+        2 * r .* (r >= 0 & r < 0.5) +...
         0 * (r <= 0);
 end
