@@ -8,13 +8,20 @@
 % U has the shape: (3, n_cells + 4)
 % F has the shape: (3, n_cells + 1), and flux is defined only for non-fictitious cells.
 
-function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cfl_coeff, FSI)
+function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cfl_coeff, FSI, dt_max)
+ 
+if nargin < 10
+    dt_max = Inf;
+end
+
+
     % First, calculate flux by the WAF method.
     % L is the zero-displacement length of the fluid domain.
 
     % a: Solve Riemann problem
     U_L = U_n(:, 1:end - 1);
     U_R = U_n(:, 2:end);
+
     riemann_solution = riemann_roe(U_L, U_R, gamma);
     %riemann_solution = riemann_exact(U_L, U_R, gamma);
     density_jumps = riemann_solution{2};
@@ -46,29 +53,43 @@ function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cf
     end
 
     dx_n = (u_str_n + L) / n_cells;
+    dt_CFL = cfl_coeff * dx_n / max(abs(wave_velocities), [], "all") * 0.95; % Decrease dt by a little bit to hopefully reach a good solution by a reasonable number of iterations.
+
+    dt = min(dt_CFL, dt_max);
+    dt_iter = 0;
 
     while ~dt_good
-        r_i_k = flow_parameters(density_jumps, wave_velocities);
-        r_i_k_e = flow_parameters(energy_jumps, wave_velocities);
-        dt = cfl_coeff * dx_n / max(abs(wave_velocities), [], "all") * 0.95; % Decrease dt by a little bit to hopefully reach a good solution by a reasonable number of iterations.
-    
+
+        dt_iter = dt_iter + 1;
+
         % Get predicted structural position
         [u_str_nplusone, ~, ~, u_d_avg] = structural_predictor(u_str_n, u_d_n, u_dd_n, dt);
         dx_nplusone = (u_str_nplusone + L) / n_cells;
-    
+
         % Calculate coordinate velocity at each cell boundary (including the
         % imaginary cells). Then, check Courant number at each cell and 
         interface_velocities = u_d_avg / n_cells * (-2:n_cells + 2);
         wave_velocities = riemann_solution{1} - interface_velocities(2:end - 1);
-    
+
         courant_k = wave_velocities(:, 2:end - 1) / (dx_n / dt);
-        
-        if all(abs(courant_k) < cfl_coeff)
+
+        if all(isfinite(courant_k), 'all') && all(abs(courant_k) <= cfl_coeff, 'all') && dx_nplusone > 0
+
             dt_good = true;
+
+        else
+
+            dt = dt / 2;
+
         end
     end
 
+
+    r_i_k = flow_parameters(density_jumps, wave_velocities);
+    r_i_k_e = flow_parameters(energy_jumps, wave_velocities);
+
     B_k = min(superbee_limiter(r_i_k), superbee_limiter(r_i_k_e)); % Choose minimum of density-based or energy-based limiter.
+
 
     modified_courant = sign(courant_k) .* (1 - (1 - abs(courant_k)) .* B_k);
     if any(abs(modified_courant) > 1)
@@ -125,6 +146,12 @@ function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cf
     % Derived from the flux from U_L_star and U_R_star.
     F_n = 0.5 * (all_Fs(:, 2:end-1, 1) + all_Fs(:, 2:end-1, 4)) - delta_F_contribution;
 
+    % Maybe delete later
+    if FSI
+        F_n(1,end) = 0;
+        F_n(3,end) = u_d_avg * F_n(2,end);
+    end
+
     % Next, compute new properties from computed flux.
     real_cells = 3:n_cells + 2;
 
@@ -148,7 +175,7 @@ function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cf
         U2_right_fictitious = (- v_right + 2 * u_d_avg) .* U1_right_fictitious; % density * velocity
         
         % Pressure calculation. See Equation 3 in Toro for pressure-energy relation.
-        p_right_fictitious = compute_fluid_pressure(U_right(3), gamma, U_right(1), U_right(2) ./ U_right(1));
+        p_right_fictitious = compute_fluid_pressure(U_right(3,:), gamma, U_right(1,:), U_right(2,:) ./ U_right(1,:));
         U3_right_fictitious = 0.5 * U1_right_fictitious .* (U2_right_fictitious ./ U1_right_fictitious).^2 + ...
             p_right_fictitious / (gamma - 1);
     
@@ -180,7 +207,7 @@ function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cf
         surface_p = p_N + C_N / (2 * A_N) * (C_N + (C_N^2 + 4 * A_N * (B_N + p_N))^0.5);
     end
 
-    U_F_p = {U_nplusone, F_diff, surface_p, dt};
+    U_F_p = {U_nplusone, F_diff, surface_p, dt, u_str_nplusone};
 end
 
 function riemann_solution = riemann_exact(U_L, U_R, gamma)
@@ -342,22 +369,36 @@ end
    
 
 function r_i_k = flow_parameters(density_jumps, wave_velocities)
-    % Flow parameters for each wave at each interface (Equation 98 in Toro)
-    positive_velocity = wave_velocities(:, 2:end - 1) > 0;
-    negative_velocity = wave_velocities(:, 2:end - 1) < 0;
-    % r corresponds to i = 2-(N - 1)
-    r_i_k = density_jumps(:, 1:end - 2) ./ density_jumps(:, 2:end - 1) .* positive_velocity + density_jumps(:, 3:end) ./ density_jumps(:, 2:end - 1) .* negative_velocity;
-    num_signs = sign(density_jumps(:, 1:end - 2)) .* positive_velocity + sign(density_jumps(:, 3:end)) .* negative_velocity + 0.5;
-    denom_signs = sign(density_jumps(:, 2:end - 1)) + 0.5; % Nudge zeros to be positive
-    net_signs = num_signs .* denom_signs;
-    r_i_k(isnan(r_i_k)) = net_signs(isnan(r_i_k)) * 8; % Chosen arbitrarily. Could change later if we want.
+
+    % Identify neighboring and current wave jumps
+    left_jump = density_jumps(:, 1:end-2);
+    center_jump = density_jumps(:, 2:end-1);
+    right_jump = density_jumps(:, 3:end);
+
+    % Determine wave propagation direction
+    positive_velocity = wave_velocities(:, 2:end-1) > 0;
+    negative_velocity = wave_velocities(:, 2:end-1) < 0;
+
+    % Initialize flow parameters
+    r_i_k = zeros(size(center_jump));
+
+    % Identify valid denominators
+    valid = center_jump ~= 0;
+
+    % Positive wave velocity: use left neighboring jump
+    idx_positive = positive_velocity & valid;
+    r_i_k(idx_positive) = left_jump(idx_positive) ./ center_jump(idx_positive);
+
+    % Negative wave velocity: use right neighboring jump
+    idx_negative = negative_velocity & valid;
+
+    r_i_k(idx_negative) = right_jump(idx_negative) ./ center_jump(idx_negative);
+    r_i_k = max(-2, min(r_i_k, 2));
+
 end
 
 function B_k = superbee_limiter(r)
-    % SUPERBEE limiter
-        B_k = 2 * (r >= 2) +...
-        r .* (r >= 1 & r < 2) +...
-        1 .* (r >= 0.5 & r < 1) + ...
-        2 * r .* (r >= 0 & r < 0.5) +...
-        0 * (r <= 0);
+
+    B_k = max(0, max(min(2*r,1), min(r,2)));
+
 end
