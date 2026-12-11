@@ -8,16 +8,15 @@
 % U has the shape: (3, n_cells + 4)
 % F has the shape: (3, n_cells + 1), and flux is defined only for non-fictitious cells.
 
-function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cfl_coeff)
+function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cfl_coeff, FSI)
     % First, calculate flux by the WAF method.
     % L is the zero-displacement length of the fluid domain.
 
     % a: Solve Riemann problem
     U_L = U_n(:, 1:end - 1);
     U_R = U_n(:, 2:end);
-    %riemann_solution = riemann_roe(U_L, U_R, gamma);
-    riemann_solution = riemann_exact(U_L, U_R, gamma);
-    wave_velocities = riemann_solution{1};
+    riemann_solution = riemann_roe(U_L, U_R, gamma);
+    %riemann_solution = riemann_exact(U_L, U_R, gamma);
     density_jumps = riemann_solution{2};
     star_state_vars = riemann_solution{3};
     energy_jumps = riemann_solution{4};
@@ -33,31 +32,48 @@ function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cf
     U_L_star = [rho_L_star; u_star .* rho_L_star; E_L_star];
     U_R_star = [rho_R_star; u_star .* rho_R_star; E_R_star];
 
+    dt_good = false;
+
+    % Estimate wave velocities for now, correct them with interface
+    % velocities below.
+    wave_velocities = riemann_solution{1}; % - interface_velocities(3:end - 2);
+
+    if ~FSI
+        u_d_avg = 0;
+        u_str_n = 0;
+        u_d_n = 0;
+        u_dd_n = 0;
+    end
+
     dx_n = (u_str_n + L) / n_cells;
 
-    r_i_k = flow_parameters(density_jumps, wave_velocities);
-    r_i_k_e = flow_parameters(energy_jumps, wave_velocities);
-    dt = cfl_coeff * dx_n / max(abs(wave_velocities), [], "all");
-    courant_k = wave_velocities(:, 2:end - 1) / (dx_n / dt);
+    while ~dt_good
+        r_i_k = flow_parameters(density_jumps, wave_velocities);
+        r_i_k_e = flow_parameters(energy_jumps, wave_velocities);
+        dt = cfl_coeff * dx_n / max(abs(wave_velocities), [], "all") * 0.95; % Decrease dt by a little bit to hopefully reach a good solution by a reasonable number of iterations.
     
-    if any(abs(courant_k) > 1)
-        disp(courant_k(abs(courant_k) > 1))
+        % Get predicted structural position
+        [u_str_nplusone, ~, ~, u_d_avg] = structural_predictor(u_str_n, u_d_n, u_dd_n, dt);
+        dx_nplusone = (u_str_nplusone + L) / n_cells;
+    
+        % Calculate coordinate velocity at each cell boundary (including the
+        % imaginary cells). Then, check Courant number at each cell and 
+        interface_velocities = u_d_avg / n_cells * (-2:n_cells + 2);
+        wave_velocities = riemann_solution{1} - interface_velocities(2:end - 1);
+    
+        courant_k = wave_velocities(:, 2:end - 1) / (dx_n / dt);
+        
+        if all(abs(courant_k) < cfl_coeff)
+            dt_good = true;
+        end
     end
 
     B_k = min(superbee_limiter(r_i_k), superbee_limiter(r_i_k_e)); % Choose minimum of density-based or energy-based limiter.
-
-    % Get predicted structural position
-    [u_str_nplusone, u_d_nplusone, ~, ~] = structural_predictor(u_str_n, u_d_n, u_dd_n, dt);
-    dx_nplusone = (u_str_nplusone + L) / n_cells;
 
     modified_courant = sign(courant_k) .* (1 - (1 - abs(courant_k)) .* B_k);
     if any(abs(modified_courant) > 1)
         disp(courant_k(abs(modified_courant) > 1))
     end
-
-    % Calculate coordinate velocity at each cell boundary (including the
-    % imaginary cells)
-    interface_velocities = u_d_nplusone / n_cells * (-2:n_cells + 2);
 
     %density = U_n(1, :);
     %velocity = U_n(2, :) ./ density;
@@ -123,24 +139,46 @@ function U_F_p = Fluid_Solver(U_n, L, u_str_n, u_d_n, u_dd_n, gamma, n_cells, cf
     U_nplusone(:, 1:2) = U_nplusone(:, 4:-1:3);
     U_nplusone(2, 1:2) = U_nplusone(2, 1:2) * -1;
 
-    % Right fictitious cell properties given by Equation 6
-    %U1_right_fictitious = U_nplusone(1, real_cells(end):-1:real_cells(end) - 1); % density
-    %U2_right_fictitious = (- U_nplusone(2, real_cells(end):-1:real_cells(end) - 1) + 2 * udot_str_nplusone) * U1_right_ficticious; % density * velocity
+    if FSI
+        % Right fictitious cell properties given by Equation 6
+        U_right = U_nplusone(:, real_cells(end):-1:real_cells(end) - 1);
+        U1_right_fictitious = U_right(1, :); % density
+        v_right = U_right(2, :) ./ U_right(1, :); % velocity
+
+        U2_right_fictitious = (- v_right + 2 * u_d_avg) .* U1_right_fictitious; % density * velocity
+        
+        % Pressure calculation. See Equation 3 in Toro for pressure-energy relation.
+        p_right_fictitious = compute_fluid_pressure(U_right(3), gamma, U_right(1), U_right(2) ./ U_right(1));
+        U3_right_fictitious = 0.5 * U1_right_fictitious .* (U2_right_fictitious ./ U1_right_fictitious).^2 + ...
+            p_right_fictitious / (gamma - 1);
     
-    %U_right = U_nplusone(:, real_cells(end):-1:real_cells(end) - 1);
-    % Pressure calculation. See Equation 3 in Toro for pressure-energy relation.
-    %p_right_fictitious = compute_fluid_pressure(U_right(3), gamma, U_right(1), U_right(2) ./ U_right(1));
-    %U3_right_fictitious = 0.5 * U1_right_ficticious .* (U2_right_ficticious ./ U1_right_ficticious).^2 + ...
-    %    p_right_fictitious / (gamma - 1);
-    % Right fictitious cells with fixed wall boundary condition
-    U1_right_fictitious = U_nplusone(1, real_cells(end):-1:real_cells(end) - 1);
-    U2_right_fictitious = -U_nplusone(2, real_cells(end):-1:real_cells(end) - 1);
-    U3_right_fictitious = U_nplusone(3, real_cells(end):-1:real_cells(end) - 1);
+    else
+        % Right fictitious cells with fixed wall boundary condition
+        U1_right_fictitious = U_nplusone(1, real_cells(end):-1:real_cells(end) - 1);
+        U2_right_fictitious = -U_nplusone(2, real_cells(end):-1:real_cells(end) - 1);
+        U3_right_fictitious = U_nplusone(3, real_cells(end):-1:real_cells(end) - 1);
+    end
 
     U_nplusone(:, real_cells(end) + 1:real_cells(end) + 2) = [U1_right_fictitious; U2_right_fictitious; U3_right_fictitious];
     
     %surface_p = p_star(end-1);
-    surface_p = F_n(2, end); % for fixed wall only
+    %surface_p = F_n(2, end); % for fixed wall only
+
+    % Calculate surface pressure according to Subramaniam equation 7. This
+    % is the exact Riemann solution at the piston boundary.
+    rho_N = U_nplusone(1, n_cells + 2); % density at final node
+    v_N = U_nplusone(2, n_cells + 2) / rho_N;
+    p_N = compute_fluid_pressure(U_nplusone(3, n_cells + 2), gamma, rho_N, v_N);
+    a_N = sqrt(gamma * p_N / rho_N);
+    A_N = 2 / ((gamma + 1) * rho_N);
+    B_N = (gamma - 1) / (gamma + 1) * p_N;
+    C_N = v_N - u_d_avg;
+
+    if v_N < u_d_avg
+        surface_p = p_N * (1 + 0.5 * (gamma - 1) * (C_N / a_N))^(2 * gamma / (gamma - 1));
+    else
+        surface_p = p_N + C_N / (2 * A_N) * (C_N + (C_N^2 + 4 * A_N * (B_N + p_N))^0.5);
+    end
 
     U_F_p = {U_nplusone, F_diff, surface_p, dt};
 end
@@ -181,6 +219,7 @@ function riemann_solution = riemann_exact(U_L, U_R, gamma)
         while residual(upper) < 0
             upper = 2 * upper;
         end
+
         if residual(upper) == 0
             p_star = upper;
         else
