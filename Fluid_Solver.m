@@ -18,6 +18,29 @@ end
     % First, calculate flux by the WAF method.
     % L is the zero-displacement length of the fluid domain.
 
+    % Update right fictitious cells using current structural velocity
+
+    if FSI
+        v_wall = u_d_n;
+    else
+        v_wall = 0;
+    end
+
+    U_right = U_n(:, n_cells+2:-1:n_cells+1);
+
+    rho_right = U_right(1,:);
+    v_right = U_right(2,:)./rho_right;
+
+    p_right = compute_fluid_pressure(U_right(3,:), gamma, rho_right, v_right);
+
+    % Equation 6: Moving-wall boundary condition
+    v_fictitious = -v_right + 2*v_wall;
+
+    E_fictitious = compute_fluid_energy(p_right, gamma, rho_right, v_fictitious);
+
+    U_n(:,n_cells+3:n_cells+4) = [rho_right; rho_right.*v_fictitious; E_fictitious];
+
+
     % a: Solve Riemann problem
     U_L = U_n(:, 1:end - 1);
     U_R = U_n(:, 2:end);
@@ -146,11 +169,32 @@ end
     % Derived from the flux from U_L_star and U_R_star.
     F_n = 0.5 * (all_Fs(:, 2:end-1, 1) + all_Fs(:, 2:end-1, 4)) - delta_F_contribution;
 
-    % Maybe delete later
-    if FSI
-        F_n(1,end) = 0;
-        F_n(3,end) = u_d_avg * F_n(2,end);
+    % Calculate surface pressure according to Subramaniam Equation 7
+    % Use current fluid properties before updating the fluid domain
+
+    rho_N = U_n(1, n_cells + 2);
+    v_N = U_n(2, n_cells + 2) / rho_N;
+
+    p_N = compute_fluid_pressure(U_n(3, n_cells + 2), gamma, rho_N, v_N);
+
+    a_N = sqrt(gamma * p_N / rho_N);
+
+    A_N = 2 / ((gamma + 1) * rho_N);
+    B_N = (gamma - 1) / (gamma + 1) * p_N;
+    C_N = v_N - u_d_avg;
+
+    if v_N < u_d_avg
+
+        surface_p = p_N * (1 + 0.5 * (gamma - 1) * (C_N / a_N))^(2 * gamma / (gamma - 1));
+    else
+
+        surface_p = p_N + C_N / (2 * A_N) * (C_N + (C_N^2 + 4 * A_N * (B_N + p_N))^0.5);
     end
+
+    % Apply consistent piston boundary fluxes
+    F_n(1,end) = 0;
+    F_n(2,end) = surface_p;
+    F_n(3,end) = u_d_avg * surface_p;
 
     % Next, compute new properties from computed flux.
     real_cells = 3:n_cells + 2;
@@ -187,26 +231,8 @@ end
     end
 
     U_nplusone(:, real_cells(end) + 1:real_cells(end) + 2) = [U1_right_fictitious; U2_right_fictitious; U3_right_fictitious];
-    
-    %surface_p = p_star(end-1);
-    %surface_p = F_n(2, end); % for fixed wall only
-
-    % Calculate surface pressure according to Subramaniam equation 7. This
-    % is the exact Riemann solution at the piston boundary.
-    rho_N = U_nplusone(1, n_cells + 2); % density at final node
-    v_N = U_nplusone(2, n_cells + 2) / rho_N;
-    p_N = compute_fluid_pressure(U_nplusone(3, n_cells + 2), gamma, rho_N, v_N);
-    a_N = sqrt(gamma * p_N / rho_N);
-    A_N = 2 / ((gamma + 1) * rho_N);
-    B_N = (gamma - 1) / (gamma + 1) * p_N;
-    C_N = v_N - u_d_avg;
-
-    if v_N < u_d_avg
-        surface_p = p_N * (1 + 0.5 * (gamma - 1) * (C_N / a_N))^(2 * gamma / (gamma - 1));
-    else
-        surface_p = p_N + C_N / (2 * A_N) * (C_N + (C_N^2 + 4 * A_N * (B_N + p_N))^0.5);
-    end
-
+  
+   
     U_F_p = {U_nplusone, F_diff, surface_p, dt, u_str_nplusone};
 end
 
